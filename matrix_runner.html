@@ -1,0 +1,380 @@
+<!DOCTYPE html>
+<html>
+<head>
+  <meta charset="utf-8" />
+  <title>Matrix Escape — Homogeneous Matrix Survival</title>
+  <style>
+    :root { --bg:#071017; --panel:#0b2430; --accent:#46c8d9; --danger:#ffa65c; }
+    body { margin:0; height:100vh; display:flex; align-items:center; justify-content:center; background:var(--bg); color:#dff6ff; font-family:Inter, Roboto, system-ui; }
+    canvas { background: #071017; border:3px solid rgba(255,255,255,0.05); box-shadow:0 12px 40px rgba(0,0,0,0.7); }
+    .hud { position:absolute; left:22px; top:18px; color:#bfe9ff; font-weight:600; pointer-events:none; }
+    .hint { position:absolute; right:22px; top:18px; color:#9fb6c6; pointer-events:none; font-size:14px; }
+    .container { position:relative; }
+  </style>
+</head>
+<body>
+  <div class="container">
+    <div class="hud" id="hud">Score: 0 • Orbs: 0</div>
+    <div class="hint" id="hint">Arrows / WASD to move • Space to start/restart</div>
+    <canvas id="game" width="820" height="520"></canvas>
+  </div>
+
+<script>
+// -------------------- Matrix utilities (3x3 homogeneous) --------------------
+function matMul(A,B){
+  const R = [[0,0,0],[0,0,0],[0,0,0]];
+  for (let r=0;r<3;r++){
+    for (let c=0;c<3;c++){
+      R[r][c] = A[r][0]*B[0][c] + A[r][1]*B[1][c] + A[r][2]*B[2][c];
+    }
+  }
+  return R;
+}
+function translation(tx,ty){ return [[1,0,tx],[0,1,ty],[0,0,1]]; }
+function rotation(a){ const c=Math.cos(a), s=Math.sin(a); return [[c,-s,0],[s,c,0],[0,0,1]]; }
+function scaling(sx,sy){ return [[sx,0,0],[0,sy,0],[0,0,1]]; }
+function transformPoint(M,p){
+  return { x: M[0][0]*p.x + M[0][1]*p.y + M[0][2], y: M[1][0]*p.x + M[1][1]*p.y + M[1][2] };
+}
+
+// -------------------- Canvas & Input --------------------
+const canvas = document.getElementById('game');
+const ctx = canvas.getContext('2d');
+const W = canvas.width, H = canvas.height;
+
+let keys = {};
+window.addEventListener('keydown', e => { keys[e.key] = true; if (["ArrowUp","ArrowDown","ArrowLeft","ArrowRight"," ","w","a","s","d"].includes(e.key)) e.preventDefault(); });
+window.addEventListener('keyup', e => { keys[e.key] = false; });
+
+// -------------------- Player --------------------
+const player = { x: 120, y: H - 90, r: 12, speed: 3.2 };
+
+// -------------------- Shapes (local coord polygons) --------------------
+function square(h){ return [{x:-h,y:-h},{x:h,y:-h},{x:h,y:h},{x:-h,y:h}]; }
+function triangle(h){ return [{x:0,y:-h},{x:h,y:h},{x:-h,y:h}]; }
+
+// -------------------- Game objects --------------------
+let obstacles = [
+  // orbiting square: orbits a base center
+  {
+    kind:'orbit',
+    shape: square(36),
+    baseCenter: {x: 380, y: 170},
+    orbitRadius: 150,
+    orbitRate: 0.9, // degrees per second factor
+    angle: 0,
+    spinRate: 0.9 // radians/sec for self rotation
+  },
+  // pulsing triangle: pulses scale and spins around its center
+  {
+    kind:'pulse',
+    shape: triangle(40),
+    center: {x: 650, y: 160},
+    baseScale: 0.8,
+    pulseAmp: 0.5,
+    pulseRate: 1.2, // cycles/sec
+    angle: 0,
+    spinRate: -1.2
+  },
+  // chaser square: translates toward player
+  {
+    kind:'chase',
+    shape: square(28),
+    pos: {x: 650, y: 420},
+    angle: 0,
+    spinRate: 1.0,
+    speed: 0.65
+  }
+];
+
+// collectibles (simple circles)
+let orbs = [];
+
+// game state
+let running = false;
+let gameOver = false;
+let startTime = 0;
+let score = 0;
+let orbCount = 0;
+let difficulty = 1.0;
+
+// -------------------- Utility: apply transform to shape --------------------
+function applyTransform(shape, M){
+  return shape.map(p => transformPoint(M, p));
+}
+
+// -------------------- Collision helpers --------------------
+function pointInPoly(pt, poly){
+  let inside=false;
+  for (let i=0,j=poly.length-1;i<poly.length;j=i++){
+    const xi=poly[i].x, yi=poly[i].y;
+    const xj=poly[j].x, yj=poly[j].y;
+    const intersect = ((yi>pt.y)!==(yj>pt.y)) && (pt.x < (xj-xi)*(pt.y-yi)/(yj-yi + 1e-12) + xi);
+    if (intersect) inside = !inside;
+  }
+  return inside;
+}
+function circlePolyCollision(circle, poly){
+  if (pointInPoly({x:circle.x,y:circle.y}, poly)) return true;
+  for (let i=0;i<poly.length;i++){
+    const a = poly[i], b = poly[(i+1)%poly.length];
+    const vx = b.x - a.x, vy = b.y - a.y;
+    const wx = circle.x - a.x, wy = circle.y - a.y;
+    const lensq = vx*vx + vy*vy;
+    let t = lensq>0 ? (wx*vx + wy*vy)/lensq : 0;
+    t = Math.max(0, Math.min(1, t));
+    const px = a.x + vx*t, py = a.y + vy*t;
+    const dx = circle.x-px, dy = circle.y-py;
+    if (dx*dx + dy*dy <= circle.r*circle.r) return true;
+  }
+  return false;
+}
+
+// -------------------- Orbs management --------------------
+function spawnOrb(){
+  // avoid spawning too close to player
+  for (let tries=0;tries<30;tries++){
+    const x = 60 + Math.random()*(W-120);
+    const y = 60 + Math.random()*(H-120);
+    const dx = x - player.x, dy = y - player.y;
+    if (Math.hypot(dx,dy) < 100) continue;
+    orbs.push({x,y,r:8, picked:false});
+    return;
+  }
+}
+function collectOrbs(){
+  for (let o of orbs){
+    if (!o.picked){
+      const dx = o.x - player.x, dy = o.y - player.y;
+      if (dx*dx + dy*dy <= (o.r + player.r)*(o.r + player.r)){
+        o.picked = true;
+        orbCount++;
+        score += 1.5; // immediate score bonus
+      }
+    }
+  }
+  // remove old picked orbs
+  orbs = orbs.filter(o => !o.picked);
+}
+
+// -------------------- Game reset / start --------------------
+function resetGame(){
+  player.x = 120; player.y = H - 90;
+  orbs = [];
+  orbCount = 0;
+  score = 0;
+  difficulty = 1.0;
+  obstacles[0].angle = 0;
+  obstacles[1].angle = 0;
+  obstacles[2].pos.x = 650; obstacles[2].pos.y = 420;
+  running = false; gameOver = false;
+}
+function startGame(){
+  resetGame();
+  running = true;
+  startTime = performance.now();
+  // spawn some initial orbs
+  for (let i=0;i<4;i++) spawnOrb();
+}
+
+// -------------------- Update obstacles & transform them --------------------
+function updateObstacles(dt){
+  const transformed = [];
+  for (let ob of obstacles){
+    if (ob.kind === 'orbit'){
+      // orbit around base center
+      ob.angle += ob.spinRate * 0.001 * dt * difficulty; // self spin (radians normalized by dt)
+      const orbitAngle = (performance.now() * 0.001 * ob.orbitRate * difficulty) % (Math.PI*2);
+      const tx = ob.baseCenter.x + Math.cos(orbitAngle) * ob.orbitRadius;
+      const ty = ob.baseCenter.y + Math.sin(orbitAngle*1.25) * (ob.orbitRadius*0.45);
+      const S = scaling(1,1);
+      const R = rotation(ob.angle);
+      const T = translation(tx,ty);
+      const M = matMul(T, matMul(R, S)); // T * R * S
+      transformed.push({poly: applyTransform(ob.shape, M), ob});
+    } else if (ob.kind === 'pulse'){
+      ob.angle += ob.spinRate * 0.001 * dt * difficulty;
+      const t = performance.now() * 0.001 * ob.pulseRate * difficulty;
+      const s = ob.baseScale + Math.sin(t) * ob.pulseAmp;
+      const S = scaling(s, s*0.9);
+      const R = rotation(ob.angle);
+      const T = translation(ob.center.x, ob.center.y);
+      const M = matMul(T, matMul(R, S));
+      transformed.push({poly: applyTransform(ob.shape, M), ob});
+    } else if (ob.kind === 'chase'){
+      ob.angle += ob.spinRate * 0.001 * dt * difficulty;
+      // move toward player
+      const dx = player.x - ob.pos.x, dy = player.y - ob.pos.y;
+      const dist = Math.hypot(dx,dy) + 1e-6;
+      ob.pos.x += (dx/dist) * ob.speed * difficulty * dt * 0.06;
+      ob.pos.y += (dy/dist) * ob.speed * difficulty * dt * 0.06;
+      const S = scaling(1,1);
+      const R = rotation(ob.angle);
+      const T = translation(ob.pos.x, ob.pos.y);
+      const M = matMul(T, matMul(R, S));
+      transformed.push({poly: applyTransform(ob.shape, M), ob});
+    }
+  }
+  return transformed;
+}
+
+// -------------------- Drawing helpers --------------------
+function strokePoly(poly, color='rgba(255,160,100,0.95)', width=3){
+  ctx.beginPath();
+  ctx.moveTo(poly[0].x, poly[0].y);
+  for (let i=1;i<poly.length;i++) ctx.lineTo(poly[i].x, poly[i].y);
+  ctx.closePath();
+  ctx.lineWidth = width;
+  ctx.strokeStyle = color;
+  ctx.stroke();
+}
+function fillPoly(poly, color='rgba(255,160,100,0.08)'){
+  ctx.beginPath();
+  ctx.moveTo(poly[0].x, poly[0].y);
+  for (let i=1;i<poly.length;i++) ctx.lineTo(poly[i].x, poly[i].y);
+  ctx.closePath();
+  ctx.fillStyle = color;
+  ctx.fill();
+}
+function drawPlayer(){
+  ctx.beginPath();
+  ctx.arc(player.x, player.y, player.r+6, 0, Math.PI*2);
+  ctx.fillStyle = 'rgba(70,200,220,0.06)';
+  ctx.fill();
+  ctx.beginPath();
+  ctx.arc(player.x, player.y, player.r, 0, Math.PI*2);
+  ctx.fillStyle = '#46c8d9';
+  ctx.fill();
+  ctx.lineWidth = 1;
+  ctx.strokeStyle = '#c6f7ff';
+  ctx.stroke();
+}
+function drawOrb(o){
+  ctx.beginPath();
+  ctx.arc(o.x, o.y, o.r+6, 0, Math.PI*2);
+  ctx.fillStyle = 'rgba(180,240,120,0.06)';
+  ctx.fill();
+  ctx.beginPath();
+  ctx.arc(o.x, o.y, o.r, 0, Math.PI*2);
+  ctx.fillStyle = '#b8ff89';
+  ctx.fill();
+  ctx.strokeStyle = 'rgba(255,255,255,0.6)';
+  ctx.lineWidth = 0.8;
+  ctx.stroke();
+}
+
+// -------------------- Main loop --------------------
+let last = performance.now();
+function loop(now){
+  const dt = Math.min((now - last), 40); // clamp
+  last = now;
+
+  // update when running
+  if (running && !gameOver){
+    // player movement
+    const moveSpeed = player.speed * (1 + 0.02 * Math.floor(score/5));
+    if (keys['ArrowLeft'] || keys['a']) player.x -= moveSpeed * (dt/16.66);
+    if (keys['ArrowRight']|| keys['d']) player.x += moveSpeed * (dt/16.66);
+    if (keys['ArrowUp']   || keys['w']) player.y -= moveSpeed * (dt/16.66);
+    if (keys['ArrowDown'] || keys['s']) player.y += moveSpeed * (dt/16.66);
+    player.x = Math.max(player.r, Math.min(W-player.r, player.x));
+    player.y = Math.max(player.r, Math.min(H-player.r, player.y));
+
+    // difficulty and score
+    score = (performance.now() - startTime) * 0.001 + orbCount * 0.5;
+    difficulty = 1 + Math.min(2.5, score * 0.03);
+
+    // occasionally spawn orbs faster with difficulty
+    if (Math.random() < 0.01 * difficulty) spawnOrb();
+  }
+
+  // background
+  ctx.fillStyle = '#071017';
+  ctx.fillRect(0,0,W,H);
+
+  // subtle grid
+  ctx.save();
+  ctx.globalAlpha = 0.05;
+  ctx.strokeStyle = '#9fb6c6';
+  ctx.lineWidth = 1;
+  for (let x=0;x<W;x+=60){ ctx.beginPath(); ctx.moveTo(x,0); ctx.lineTo(x,H); ctx.stroke(); }
+  for (let y=0;y<H;y+=60){ ctx.beginPath(); ctx.moveTo(0,y); ctx.lineTo(W,y); ctx.stroke(); }
+  ctx.restore();
+
+  // update obstacles and get transformed polygons
+  const transformed = updateObstacles(dt);
+
+  // draw obstacles and check collisions
+  let collided = false;
+  for (let t of transformed){
+    fillPoly(t.poly);
+    strokePoly(t.poly);
+    if (circlePolyCollision({x:player.x,y:player.y,r:player.r}, t.poly)) collided = true;
+  }
+
+  // draw orbs and collect
+  for (let o of orbs) drawOrb(o);
+  if (running && !gameOver) collectOrbs();
+
+  // draw player on top
+  drawPlayer();
+
+  // HUD
+  document.getElementById('hud').textContent = 'Score: ' + score.toFixed(1) + ' • Orbs: ' + orbCount;
+
+  // game state overlays
+  if (!running && !gameOver){
+    // start screen
+    ctx.save();
+    ctx.fillStyle = 'rgba(0,0,0,0.45)';
+    ctx.fillRect(W/2-260, H/2-86, 520, 172);
+    ctx.fillStyle = '#fff';
+    ctx.font = '28px Inter, system-ui';
+    ctx.textAlign = 'center';
+    ctx.fillText('MATRIX ESCAPE', W/2, H/2 - 10);
+    ctx.font = '16px Inter, system-ui';
+    ctx.fillStyle = '#bfe9ff';
+    ctx.fillText('Avoid the transformed enemies • Collect orbs for bonus points', W/2, H/2 + 18);
+    ctx.fillStyle = '#9fb6c6';
+    ctx.fillText('Press Space to start', W/2, H/2 + 46);
+    ctx.restore();
+  }
+
+  if (running && !gameOver && collided){
+    gameOver = true;
+    running = false;
+  }
+
+  if (gameOver){
+    ctx.save();
+    ctx.fillStyle = 'rgba(0,0,0,0.55)';
+    ctx.fillRect(W/2-220, H/2-90, 440, 180);
+    ctx.fillStyle = '#ffb7a0';
+    ctx.font = '28px Inter, system-ui';
+    ctx.textAlign = 'center';
+    ctx.fillText('GAME OVER', W/2, H/2 - 12);
+    ctx.fillStyle = '#fff';
+    ctx.font = '18px Inter, system-ui';
+    ctx.fillText('You survived ' + score.toFixed(2) + ' seconds', W/2, H/2 + 16);
+    ctx.fillStyle = '#9fb6c6';
+    ctx.fillText('Press Space to restart', W/2, H/2 + 48);
+    ctx.restore();
+  }
+
+  requestAnimationFrame(loop);
+}
+
+// -------------------- Space / start handling --------------------
+window.addEventListener('keydown', e => {
+  if (e.code === 'Space') {
+    if (!running && !gameOver) startGame();
+    else if (gameOver) startGame();
+  }
+});
+
+// -------------------- Initialize --------------------
+resetGame();
+requestAnimationFrame(loop);
+</script>
+</body>
+</html>
